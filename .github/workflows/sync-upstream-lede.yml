@@ -1,0 +1,82 @@
+name: Sync upstream and verify LEDE package
+
+on:
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream-lede
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'huajiaoshu520/luci-app-xboxdownload-openwrt' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Merge upstream into a local candidate
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git fetch --no-tags https://github.com/Zachery-Liu/luci-app-xboxdownload-openwrt.git main
+          git merge --no-edit FETCH_HEAD
+
+      - name: Verify the LEDE package install recipe
+        run: |
+          set -euo pipefail
+          build=$(mktemp -d)
+          trap 'rm -rf "$build"' EXIT
+          mkdir -p "$build/image" "$build/lede/package/feeds/xboxdownload"
+          touch "$build/rules.mk"
+          ln -s "$GITHUB_WORKSPACE/feed/luci-app-xboxdownload-openwrt" \
+            "$build/lede/package/feeds/xboxdownload/luci-app-xboxdownload-openwrt"
+          cat > "$build/package.mk" <<'MAKE'
+          CP := cp -fpR
+          INSTALL_BIN := install -m 0755
+          INSTALL_DATA := install -m 0644
+          INSTALL_DIR := install -d -m 0755
+          MAKE
+          cat > "$build/check.mk" <<'MAKE'
+          include Makefile
+          check:
+          	$(call Package/$(PKG_NAME)/install,$(DEST))
+          MAKE
+          make -C "$build/lede/package/feeds/xboxdownload/luci-app-xboxdownload-openwrt" \
+            -f "$build/check.mk" check TOPDIR="$build" INCLUDE_DIR="$build" DEST="$build/image" MENU=
+          python3 - "$build/image" <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          service = "xboxdownload_openwrt"
+          version = Path("package/VERSION").read_text().strip()
+          assert re.fullmatch(r"\d+\.\d+\.\d+-r\d+", version), version
+          menu = json.loads((root / f"usr/share/luci/menu.d/luci-app-{service}.json").read_text())
+          views = [entry["action"]["path"] for entry in menu.values()
+                   if entry.get("action", {}).get("type") == "view"]
+          resources = root / "www/luci-static/resources"
+          assert views, "LuCI menu has no view"
+          for view in views:
+              assert (resources / f"view/{view}.js").is_file(), view
+              assert (resources / view / "about.js").is_file(), view
+          data = root / f"usr/share/{service}"
+          assert (data / "package-format").read_text().strip() == "ipk"
+          assert (data / "release-keys/xboxdownload-openwrt-release.pem").is_file()
+          for script in [root / f"etc/init.d/{service}",
+                         root / f"usr/libexec/rpcd/{service}", data / "update"]:
+              assert script.is_file() and os.access(script, os.X_OK), script
+          PY
+
+      - name: Publish verified main
+        run: git push origin HEAD:refs/heads/main
