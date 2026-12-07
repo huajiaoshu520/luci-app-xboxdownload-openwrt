@@ -30,7 +30,7 @@ endef
 
 SERVICE:=xboxdownload_openwrt
 DATA:=usr/share/$(SERVICE)
-ASSETS:=$(SERVICE)_$(PKG_VERSION)_$(PKG_RELEASE)
+ASSETS:=$(SERVICE)_$(subst .,_,$(PKG_VERSION))_$(PKG_RELEASE)
 XBOXDOWNLOAD_MENU:=usr/share/luci/menu.d/luci-app-$(SERVICE).json
 
 define Package/$(PKG_NAME)/install
