@@ -29,34 +29,8 @@ fi
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 
-mkdir -p "$project/dist" "$stage/lib/upgrade/keep.d"
-cp -R "$project/package/root/." "$stage/"
-
-# LuCI's resource version tracks LuCI itself. Give plugin assets fresh URLs when their content changes.
-resources="$stage/www/luci-static/resources"
-assets=xboxdownload_openwrt
-cp "$project/docs/assets/logo.svg" "$resources/$assets/logo.svg"
-asset_hash=$(cd "$resources" && sha256sum "view/$assets.js" "$assets"/*.js "$assets/style.css" "$assets/logo.svg" | sha256sum)
-asset_path="${assets}_$(printf '%s' "$asset_hash" | cut -c1-12)"
-sed -e "s/'require $assets\./'require $asset_path./" -e "s|'$assets/|'$asset_path/|" \
-	"$resources/view/$assets.js" > "$resources/view/$asset_path.js"
-rm "$resources/view/$assets.js"
-mv "$resources/$assets" "$resources/$asset_path"
-sed -i "s/\"path\": \"$assets\"/\"path\": \"$asset_path\"/" \
-	"$stage/usr/share/luci/menu.d/luci-app-$assets.json"
-
-data="$stage/usr/share/$assets"
-mkdir -p "$data/release-keys"
-cp "$project/package/xboxdownload-openwrt-release.pem" "$data/release-keys/"
-if [ "$format" = ipk ]; then
-	printf '%s\n' ipk > "$data/package-format"
-fi
-find "$stage" -type d -exec chmod 0755 {} +
-find "$stage" -type f -exec chmod 0644 {} +
-chmod 0755 "$stage/etc/init.d/xboxdownload_openwrt" "$stage/usr/libexec/rpcd/xboxdownload_openwrt" \
-	"$data/http/cgi-bin/redirect" "$data/supervise" "$data/update"
-
-printf '%s\n' /etc/config/xboxdownload_openwrt /etc/xboxdownload_openwrt/ > "$stage/lib/upgrade/keep.d/$name"
+mkdir -p "$project/dist"
+sh "$project/package/stage.sh" "$stage" "$format"
 if [ "$format" = ipk ]; then
 	control="$stage/CONTROL"
 	mkdir "$control"
@@ -64,7 +38,7 @@ if [ "$format" = ipk ]; then
 Package: $name
 Version: $version
 Architecture: all
-Depends: luci-base, dnsmasq, uhttpd, firewall4, curl, ca-bundle, uclient-fetch, openssl-util
+Depends: luci-base, dnsmasq, uhttpd, nftables, curl, ca-bundle, uclient-fetch, flock, openssl-util
 Installed-Size: 0
 Description: Lightweight Xbox Live CDN redirects and speed tests
 EOF
@@ -92,7 +66,7 @@ printf '/etc/config/xboxdownload_openwrt %s\n' "$(sha256sum "$stage/etc/config/x
 "$tool" mkpkg \
 	--info "name:$name" --info "version:$version" --info arch:noarch \
 	--info 'description:Lightweight Xbox Live CDN redirects and speed tests' \
-	--info 'depends:luci-base dnsmasq uhttpd firewall4 curl ca-bundle uclient-fetch' \
+	--info 'depends:luci-base dnsmasq uhttpd nftables curl ca-bundle uclient-fetch' \
 	--script "post-install:$project/package/post-install" \
 	--script "pre-upgrade:$project/package/pre-upgrade" \
 	--script "post-upgrade:$project/package/post-install" \

@@ -3,6 +3,8 @@ DATA=/usr/share/xboxdownload_openwrt
 UPDATE_HISTORY=/etc/xboxdownload_openwrt
 DNS_PORT=15353
 HTTP_PORT=18080
+# Keep device DNS ahead of the -105 prerouting chain used by some firmware builds.
+DNS_NAT_PRIORITY=-110
 HTTP_ADDRESS=192.0.0.8
 DNS_ZONE=53953
 # Consumed by the init script when generating nftables rules.
@@ -20,16 +22,17 @@ CONFIG_LOCK=/var/lock/xboxdownload_openwrt_config.flock
 # shellcheck disable=SC2034
 UPGRADE_LOCK=/var/lock/xboxdownload_openwrt_upgrade.flock
 SERVICE_START_TIMEOUT=25
-UPSTREAM_FILE="$RUNDIR/upstreams.conf"
+UPSTREAM_DIR="$RUNDIR/upstreams"
+UPSTREAM_FILE="$UPSTREAM_DIR/default.conf"
 UPSTREAM_STATE="$RUNDIR/upstream-state"
 # Shared by the init script and supervisor.
 # shellcheck disable=SC2034
 HTTPS_ORIGINS="$RUNDIR/https-origins"
 # shellcheck disable=SC2034
 DNS_PROFILES="$RUNDIR/dns-profiles"
-NODE_KEYS="main_ip legacy_ip global_ip app_ip ps_ip ns_ip ea_ip battle_ip"
+NODE_KEYS="main_ip legacy_ip global_ip app_ip ps_ip ns_ip ea_ip battle_ip main2_ip legacy2_ip"
 LEGACY_IPV6_KEYS="ipv6_dns ipv6_block ipv6_block_ip ipv6_block_mac"
-EXTRA_KEYS="upstream probe_domain global_ip app_ip ps_ip ns_ip ea_ip battle_ip mode filter_aaaa dns_port http_port log_mode log_path ipv6_devices device_routes paused_devices"
+EXTRA_KEYS="upstream probe_domain global_ip app_ip ps_ip ns_ip ea_ip battle_ip mode filter_aaaa dns_port http_port log_mode log_path ipv6_devices device_routes paused_devices main2_ip legacy2_ip"
 SETTINGS_KEYS="enabled client main_ip legacy_ip $EXTRA_KEYS"
 
 diagnostic_log() {
@@ -284,9 +287,14 @@ read_device_route() {
 	local _route_ip
 	# The caller reads these settings by key when validating or writing dnsmasq records.
 	# shellcheck disable=SC2034
-	IFS=/ read -r _route_ip filter_aaaa upstream main_ip legacy_ip global_ip app_ip ps_ip ns_ip ea_ip battle_ip <<-EOF
+	IFS=/ read -r _route_ip filter_aaaa upstream main_ip legacy_ip global_ip app_ip ps_ip ns_ip ea_ip battle_ip main2_ip legacy2_ip <<-EOF
 	$1
 	EOF
+	# Older rows ended at battle_ip and used the same IP for both hosts in a pair.
+	case "$1" in
+		*/*/*/*/*/*/*/*/*/*/*/*/*) ;;
+		*) main2_ip=$main_ip; legacy2_ip=$legacy_ip ;;
+	esac
 }
 
 valid_upstream() {
@@ -298,7 +306,7 @@ valid_upstream() {
 }
 
 node_family_supported() {
-	case "$1:$2" in main_ip:*:*|legacy_ip:*:*) return 1 ;; esac
+	case "$1:$2" in main_ip:*:*|main2_ip:*:*|legacy_ip:*:*|legacy2_ip:*:*) return 1 ;; esac
 }
 
 validate_device_routes() (
@@ -306,7 +314,10 @@ validate_device_routes() (
 	case "$device_routes" in *[!0-9a-fA-F.:/,]*|,*|*,|*,,*) printf device_routes; exit 1 ;; esac
 	[ "${#device_routes}" -le 4096 ] || { printf device_routes; exit 1; }
 	for row in $(printf '%s\n' "$device_routes" | tr ',' ' '); do
-		[ "$(printf '%s\n' "$row" | awk -F/ '{ print NF }')" = 11 ] || { printf device_routes; exit 1; }
+		case "$(printf '%s\n' "$row" | awk -F/ '{ print NF }')" in
+			11|13) ;;
+			*) printf device_routes; exit 1 ;;
+		esac
 		address=${row%%/*}
 		[ -n "$address" ] || { printf device_routes; exit 1; }
 		case ",$client," in *",$address,"*) ;; *) printf device_routes; exit 1 ;; esac
@@ -333,6 +344,7 @@ validate_device_routes() (
 load_settings() {
 	local key default
 	config_load xboxdownload_openwrt
+	config_get dns_nat_priority main dns_nat_priority "$DNS_NAT_PRIORITY"
 	legacy_ipv6_config=0
 	device_routes=
 	for key in $SETTINGS_KEYS $LEGACY_IPV6_KEYS; do
@@ -347,6 +359,11 @@ load_settings() {
 		esac
 		config_get "$key" main "$key" "$default"
 	done
+	# An absent option predates per-host IPs. The persisted sentinel selects automatic DNS.
+	# shellcheck disable=SC2034
+	case "$main2_ip" in '') main2_ip=$main_ip ;; none) main2_ip= ;; esac
+	# shellcheck disable=SC2034
+	case "$legacy2_ip" in '') legacy2_ip=$legacy_ip ;; none) legacy2_ip= ;; esac
 	case "$ipv6_devices" in
 		none) ipv6_devices= ;;
 		legacy)
@@ -362,6 +379,12 @@ valid_listener_port() {
 			[ "$1" -ge 1024 ] && [ "$1" -le 65535 ] ;;
 		*) return 1 ;;
 	esac
+}
+
+valid_dns_nat_priority() {
+	printf '%s\n' "$1" | LC_ALL=C awk '
+		NR != 1 || $0 !~ /^(0|-?[1-9][0-9]*)$/ || ($0 + 0) < -199 || ($0 + 0) > 2147483647 { invalid=1 }
+		END { exit (NR != 1 || invalid) }'
 }
 
 validate_settings() {

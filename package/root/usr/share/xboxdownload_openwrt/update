@@ -9,7 +9,11 @@ state="$RUNDIR/update.state"
 update_log="$RUNDIR/update.log"
 keys_dir="$DATA/release-keys"
 package_format=apk
-[ "$(cat "$DATA/package-format" 2>/dev/null)" != ipk ] || package_format=ipk
+istore_meta=/lib/apk/meta/xboxdownload.json
+if [ "$(cat "$DATA/package-format" 2>/dev/null)" = ipk ]; then
+	package_format=ipk
+	istore_meta=/usr/lib/opkg/meta/xboxdownload.json
+fi
 max_bytes=2097152
 umask 077
 
@@ -113,6 +117,7 @@ reply() {
 
 check() (
 	current=$(installed_version)
+	[ ! -f "$istore_meta" ] || { reply istore; return; }
 	valid_version "$current" || { reply version; return; }
 	work=$(mktemp -d /tmp/xboxdownload-release.XXXXXX) || { reply storage; return; }
 	trap 'rm -rf "$work"' EXIT
@@ -148,12 +153,21 @@ publish_state() {
 	printf '%s %s %s\n' "$1" "$target" "${2:-}" > "$state.tmp" && mv -f "$state.tmp" "$state"
 }
 
+lock_update() {
+	if [ "$package_format" = apk ] && ! command -v flock >/dev/null 2>&1; then
+		# LuCI supplies ucode. Lock the inherited descriptor so the worker retains the same lock.
+		ucode -l fs -e 'const file = fs.fdopen(8, "w"); exit(file?.lock(ARGV[0] + "n") ? 0 : 1);' -- "$1"
+	else
+		flock -n "-$1" 8
+	fi
+}
+
 status() (
 	phase=idle
 	[ ! -f "$state" ] || read -r phase target error < "$state"
 	case "$phase" in
 		checking|downloading|verifying|installing)
-			if flock -n -s 8; then
+			if lock_update s; then
 				read -r phase target error < "$state"
 				case "$phase" in checking|downloading|verifying|installing) phase=failed; error=interrupted ;; esac
 			fi
@@ -162,6 +176,7 @@ status() (
 	json_init
 	json_add_string current "$(installed_version)"
 	json_add_string package_format "$package_format"
+	if [ -f "$istore_meta" ]; then json_add_boolean istore_managed 1; fi
 	json_add_string installed_at "$(cat "$UPDATE_HISTORY/installed-at" 2>/dev/null)"
 	json_add_string checked_at "$(cat "$UPDATE_HISTORY/checked-at" 2>/dev/null)"
 	json_add_string phase "$phase"
@@ -173,8 +188,9 @@ status() (
 
 start() (
 	target=$1
+	[ ! -f "$istore_meta" ] || { reply istore; return; }
 	valid_version "$target" || { reply invalid; return; }
-	flock -n -x 8 || { reply busy; return; }
+	lock_update x || { reply busy; return; }
 	mkdir -p "$RUNDIR" && : > "$update_log" && publish_state checking || { reply storage; return; }
 	# The worker keeps the lock and survives the package hook reloading rpcd.
 	setsid "$0" worker "$target" </dev/null >/dev/null 2>&1 &
@@ -236,11 +252,21 @@ worker() (
 		')
 		[ "$fields" = "$name $target noarch" ] || { publish_state failed metadata; return; }
 	fi
+	[ ! -f "$istore_meta" ] || { publish_state failed istore; return; }
 	publish_state installing || return
 	if [ "$package_format" = ipk ]; then
 		opkg update >> "$update_log" 2>&1 || { publish_state failed feeds; return; }
 		opkg install "$artifact" >> "$update_log" 2>&1 || { publish_state failed install; return; }
 	else
+		if ! command -v flock >/dev/null 2>&1; then
+			printf '%s\n' '未找到 flock，正在从系统软件源安装。' >> "$update_log"
+			if ! apk --wait 15 --update-cache add flock >> "$update_log" 2>&1 ||
+				! command -v flock >/dev/null 2>&1; then
+				printf '%s\n' '无法从系统软件源安装可用的 flock。' >> "$update_log"
+				publish_state failed install
+				return
+			fi
+		fi
 		apk --keys-dir "$keys_dir" --repositories-file /dev/null --no-network --wait 5 add "$artifact" >> "$update_log" 2>&1 ||
 			{ publish_state failed install; return; }
 	fi

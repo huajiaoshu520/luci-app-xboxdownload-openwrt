@@ -34,7 +34,8 @@ window.L = new LuCI({
 initial = {
     'running': True, 'enabled': True, 'dns_running': True, 'http_running': True,
     'router': '192.168.1.1', 'mode': 'redirect', 'client': '192.168.1.156',
-    'main_ip': '220.194.72.94', 'legacy_ip': '', 'log_mode': 'http', 'log_path': '0', 'filter_aaaa': '0',
+    'main_ip': '220.194.72.94', 'main2_ip': '220.194.72.94', 'legacy_ip': '', 'legacy2_ip': '',
+    'log_mode': 'http', 'log_path': '0', 'filter_aaaa': '0',
     'lan_ipv6_dns': '2001:db8::1\nfdaa:9067:4831::1\nfe80::1', 'lan_advertised_dns': 'fdaa:9067:4831::1',
     'wan6_state': 'present', 'ipv6_devices': '192.168.1.156/02:00:00:00:00:56/dns',
     'ipv6_dns_active': True, 'log': '17:14:20\tHTTP 302\t192.168.1.156\tassets1.xboxlive.com -> assets1.xboxlive.cn'
@@ -76,7 +77,8 @@ def configure_reply(state, call, requests):
         data = state.copy()
     elif method == 'update_status':
         data = {'current': '1.2.0-r0', 'phase': 'idle', 'installed_at': 1700000000,
-                'checked_at': state.get('_checked_at'), 'package_format': state.get('_package_format', 'apk')}
+                'checked_at': state.get('_checked_at'), 'package_format': state.get('_package_format', 'apk'),
+                'istore_managed': state.get('_istore_managed', False)}
         if state.get('_updates'):
             stages = state['_update_stages']
             phase = stages.pop(0) if stages else state.get('_update_outcome', 'done')
@@ -122,6 +124,19 @@ def configure_reply(state, call, requests):
         if state.pop('_configure_status_timeout', False):
             return {'jsonrpc': '2.0', 'id': call['id'], 'result': [7]}
         data = {'pending': True} if state.pop('_pending_apply', False) else {'error': ''}
+    elif method == 'dns_trace_start':
+        assert args['address'] == '192.168.1.156'
+        state['_trace_active'] = True
+        data = {'job': 'trace-test'}
+    elif method == 'dns_trace_status':
+        assert args['job'] == 'trace-test'
+        if state.pop('_trace_active', False):
+            data = {'phase': 'running'}
+        else:
+            data = state['_trace_outcome']
+    elif method == 'nat_diagnostics':
+        assert args['address'] == '192.168.1.156'
+        data = state['_nat_diagnostics']
     elif method == 'validate_backup':
         settings = json.loads(args['settings'])
         data = {'error': 'client_subnet' if any(not lan_client(ip) for ip in
@@ -227,13 +242,15 @@ def hold_rpc(page, method):
 
 
 def field(page):
-    return page.locator('.xb-app').get_by_label('Xbox cn1 下载 IP')
+    return page.locator('.xb-app').get_by_label('Xbox CN1（assets1）下载 IP')
 
 
 def check_mobile_service(browser, theme):
     ipv6 = ['fd12:3456:789a:bcde:0123:4567:89ab:cdef', '2001:db8:1234:5678:9abc:def0:1111:2222', 'fe80::1']
     events = [f'Service event {number}' for number in range(1, 13)]
     state = dict(initial, lan_ipv6_dns='\n'.join(ipv6), service_log='\n'.join(events),
+                 previous_router='192.168.1.254', upstream_state='fallback',
+                 dns_nat_conflict=dict(chain='inet dnsmasq / prerouting', priority=-130, plugin_priority=-110),
                  stats=dict(dns_queries=42, http_redirects=7, uptime=62, dns_fallbacks=2, abnormal_restarts=1))
     device = hints['02:00:00:00:00:56']
     device_name = device['name']
@@ -245,6 +262,11 @@ def check_mobile_service(browser, theme):
         overview = page.locator('#cbi-xboxdownload-overview')
         settings = page.locator('#cbi-xboxdownload-settings')
         stats = page.get_by_role('region', name='运行统计')
+        notices = page.get_by_role('region', name='服务诊断提示')
+        expect(notices.locator('.alert-message.warning').get_by_role('heading')).to_have_text([
+            '检测到 DNS 接管可能冲突', '检测到路由器 LAN 地址变化', '已回退到系统 DNS', '加速服务曾异常重启'
+        ])
+        expect(notices.get_by_text('inet dnsmasq / prerouting 的优先级为 -130，插件为 -110。', exact=False)).to_be_visible()
         expect(stats.locator('dt')).to_have_text([
             'DNS 查询次数', 'HTTP 302 跳转次数', '本次服务运行时长', '加速设备', 'DNS 回退次数', '异常重启次数'
         ])
@@ -311,6 +333,92 @@ def check_mobile_service(browser, theme):
         page.close()
 
 
+def check_dns_trace(browser, theme):
+    page = browser.new_page()
+    rule = 'inet fw4 input rule udp dport 15353 drop comment "<b>test</b>" # handle 9 (verdict drop)'
+    state = dict(initial, _trace_outcome={'phase': 'blocked', 'rule': rule})
+    try:
+        serve_luci(page, theme, state, [], [])
+        page.goto(base_url + '/devices')
+        diagnose = page.get_by_role('button', name='DNS 接管诊断 192.168.1.156')
+        diagnose.click()
+        dialog = page.get_by_role('dialog', name='DNS 接管诊断 · 192.168.1.156')
+        expect(dialog.get_by_text('请现在在 Xbox 上测试网络连接。', exact=False)).to_be_visible()
+        expect(dialog.locator('pre')).to_be_hidden()
+        expect(dialog.locator('pre')).to_have_text(rule)
+        expect(dialog.locator('pre b')).to_have_count(0)
+        dialog.get_by_role('button', name='关闭').click()
+        state['_trace_outcome'] = {'phase': 'system', 'port': 15354, 'listener': 'ok',
+                                   'plugin_host': '', 'system_host': 'www.microsoft.com'}
+        diagnose.click()
+        expect(dialog.get_by_text('抵达路由器的 53 端口', exact=False)).to_be_visible()
+        expect(dialog.get_by_text('插件监听 15354', exact=True)).to_be_visible()
+        expect(dialog.get_by_text('系统 DNS 探测成功', exact=False)).to_be_visible()
+        expect(dialog.locator('pre')).to_be_hidden()
+        dialog.get_by_role('button', name='关闭').click()
+        state['_trace_outcome'] = {'phase': 'no_queries'}
+        diagnose.click()
+        expect(dialog.get_by_text('本次未观察到设备发往路由器的 DNS 请求。', exact=False)).to_be_visible()
+        expect(dialog.get_by_text('已确认防火墙拦截', exact=False)).to_have_count(0)
+    finally:
+        page.close()
+
+
+def check_nat_diagnostics(browser, theme):
+    page = browser.new_page()
+    state = dict(initial, running=False, paused_devices=initial['client'], _nat_diagnostics={
+        'route': {'kind': 'shared', 'device': 'pppoe-wan', 'address': '100.72.18.24'},
+        'mappings_available': True,
+        'mappings': [{'protocol': 'UDP', 'external': 3074, 'internal': 3074}]
+    })
+    try:
+        serve_luci(page, theme, state, [], [])
+        page.goto(base_url + '/devices')
+        diagnose = page.get_by_role('button', name='NAT 连接排查 192.168.1.156')
+        diagnose.click()
+        dialog = page.get_by_role('dialog', name='NAT 连接排查 · 192.168.1.156')
+        expect(dialog.get_by_text('100.72.18.24', exact=True)).to_be_visible()
+        expect(dialog.get_by_text('存在运营商级 NAT（CGNAT）的迹象', exact=False)).to_be_visible()
+        mapping = dialog.get_by_role('table', name='自动端口映射')
+        expect(mapping.get_by_role('columnheader')).to_have_text(['协议', '外网端口', '目标地址'])
+        expect(mapping.get_by_role('row').nth(1).get_by_role('cell')).to_have_text(['UDP', '3074', '192.168.1.156:3074'])
+        expect(dialog.get_by_text('可向运营商确认是否使用 CGNAT', exact=False)).to_be_visible()
+        expect(dialog.get_by_role('link', name='NAT 连接排查（Wiki）', exact=True)).to_have_attribute(
+            'href', 'https://github.com/Zachery-Liu/luci-app-xboxdownload-openwrt/wiki/NAT-%E8%BF%9E%E6%8E%A5%E6%8E%92%E6%9F%A5')
+        state['_nat_diagnostics'] = {'route': {'kind': 'private', 'via_lan': True, 'device': 'br-lan',
+                                             'address': '192.168.1.1', 'gateway': '192.168.1.254'},
+                                     'mappings_available': False}
+        dialog.get_by_role('button', name='重新检查').click()
+        expect(dialog.get_by_text('路由器的出口走 LAN', exact=False)).to_be_visible()
+        expect(mapping).to_have_count(0)
+        expect(dialog.get_by_text('当前无法读取系统的 UPnP 映射链', exact=False)).to_be_visible()
+        expect(dialog.get_by_text('先在 Xbox 的网络设置里核对默认网关', exact=False)).to_be_visible()
+        dialog.get_by_role('button', name='关闭').click()
+        state['_nat_diagnostics'] = {'route': {'kind': 'private', 'device': 'wan', 'address': '192.168.8.2'}}
+        diagnose.click()
+        expect(dialog.get_by_text('先查看上一级光猫或路由器', exact=False)).to_be_visible()
+        expect(dialog.get_by_role('link', name='Xbox 双重 NAT 指南')).to_have_attribute(
+            'href', 'https://support.xbox.com/help/hardware-network/connect-network/double-nat-detected')
+        dialog.get_by_role('button', name='关闭').click()
+        state['_nat_diagnostics'] = {'route': {'kind': 'public', 'device': 'wan', 'address': '8.8.8.8'},
+                                     'mappings_available': True, 'mappings': []}
+        diagnose.click()
+        expect(dialog.get_by_text('Xbox 所在 LAN 是否允许申请映射', exact=False)).to_be_visible()
+        expect(dialog.get_by_role('link', name='Xbox UPnP 排查指南')).to_have_attribute(
+            'href', 'https://support.xbox.com/help/hardware-network/connect-network/upnp-not-successful')
+        state['_nat_diagnostics']['mappings'] = [{'protocol': 'UDP', 'external': 42000, 'internal': 3074}]
+        dialog.get_by_role('button', name='重新检查').click()
+        expect(dialog.get_by_text('目标 IP 和内网端口与主机一致', exact=False)).to_be_visible()
+        expect(mapping.get_by_role('row').nth(1).get_by_role('cell')).to_have_text(['UDP', '42000', '192.168.1.156:3074'])
+        expect(dialog.get_by_role('link', name='Xbox NAT 帮助', exact=True)).to_be_visible()
+        page.set_viewport_size({'width': 360, 'height': 740})
+        cards = dialog.locator('.xb-nat-grid > section')
+        assert cards.evaluate_all('(sections) => sections[0].getBoundingClientRect().bottom <= sections[1].getBoundingClientRect().top')
+        assert dialog.evaluate('(node) => node.scrollWidth <= node.clientWidth')
+    finally:
+        page.close()
+
+
 def check_listener_settings(browser, theme):
     page = browser.new_page()
     state = dict(initial, running=False, error='DNS listener port 15353 is in use')
@@ -374,6 +482,7 @@ def check_about(browser, theme):
     expect(about.get_by_text('1.2.0-r0', exact=True)).to_be_visible()
     expect(about.get_by_text('本机固件使用 opkg', exact=False)).to_be_hidden()
     expect(about.get_by_role('link', name='前往下载')).to_be_hidden()
+    expect(about.get_by_role('link', name='切换到 GitHub 版')).to_be_hidden()
     expect(timestamps.nth(0)).to_have_attribute('datetime', '2023-11-14T22:13:20.000Z')
     expect(timestamps.nth(1)).to_have_text('从未检查')
     expect(logs).to_be_hidden()
@@ -472,6 +581,32 @@ def check_ipk_about(browser, theme):
     expect(about.get_by_text('更新完成，请刷新页面加载新版本。')).to_be_visible()
     assert state['_updates'] == ['1.2.1-r0']
     page.close()
+
+
+def check_istore_about(browser, theme):
+    store_url = 'http://luci.test/cgi-bin/luci/admin/store'
+    for package_format in ('apk', 'ipk'):
+        state = dict(initial, _package_format=package_format, _istore_managed=True)
+        page = browser.new_page()
+        serve_luci(page, theme, state, [], [])
+        page.route(store_url, lambda route: route.fulfill(body='iStore'))
+        page.goto(base_url + '/about')
+        about = page.locator('.xb-about')
+        expect(about.get_by_text('在 iStore 中查看', exact=True)).to_be_visible()
+        expect(about.get_by_text('最近检查时间', exact=True)).to_be_hidden()
+        expect(about.get_by_text('从未检查', exact=True)).to_be_hidden()
+        expect(about.get_by_text('上次更新时间', exact=True)).to_be_visible()
+        expect(about.get_by_role('button', name='安装更新')).to_be_hidden()
+        expect(about.get_by_role('button', name='检查更新')).to_be_hidden()
+        expect(about.get_by_role('link', name='前往下载')).to_be_hidden()
+        migration = about.get_by_role('link', name='切换到 GitHub 版')
+        expect(migration).to_be_visible()
+        expect(migration).to_have_attribute('href', 'https://github.com/Zachery-Liu/luci-app-xboxdownload-openwrt/wiki/'
+                                            '%E4%BB%8E-iStore-%E5%88%87%E6%8D%A2%E5%88%B0-GitHub-%E7%89%88')
+        about.get_by_role('button', name='在 iStore 中查看更新', exact=True).click()
+        expect(page).to_have_url(store_url)
+        assert '_checked_at' not in state and '_updates' not in state
+        page.close()
 
 
 def check_device_address_change(browser, theme):
@@ -767,6 +902,10 @@ with sync_playwright() as playwright:
     print('PASS: both diagnostic scopes download the router reply independently of the log preview')
     check_mobile_service(browser, bootstrap)
     print('PASS: phone-width service fields fit and display full DNS addresses and device names')
+    check_dns_trace(browser, bootstrap)
+    print('PASS: DNS tracing displays a confirmed firewall rule as text and keeps no-traffic results distinct')
+    check_nat_diagnostics(browser, bootstrap)
+    print('PASS: NAT diagnostics distinguish shared IPv4 and LAN egress, and show selected-device mappings')
     check_listener_settings(browser, bootstrap)
     print('PASS: listener settings are reachable from the service error and retain a rejected draft')
     check_device_address_change(browser, bootstrap)
@@ -775,6 +914,8 @@ with sync_playwright() as playwright:
     print('PASS: About shows update times and release notes directly, confirms upgrades and reconnects during installation')
     check_ipk_about(browser, bootstrap)
     print('PASS: IPK About starts updates through RPC and offers a download fallback')
+    check_istore_about(browser, bootstrap)
+    print('PASS: iStore-managed APK and IPK redirect update checks without calling GitHub or the installer')
     backup = check_config_backup(browser, bootstrap)
     print('PASS: backup validates and restores through the LuCI draft')
     check_cross_subnet_backup(browser, bootstrap, backup)
@@ -814,7 +955,7 @@ with sync_playwright() as playwright:
     print('PASS: LuCI rejects an off-LAN device and validates the complete manual CDN list before adding')
     app.get_by_role('checkbox', name='选择 93.184.216.21').check()
     app.get_by_role('button', name='开始测速').click()
-    app.get_by_role('button', name='选用到 Xbox cn1').click()
+    app.get_by_role('button', name='选用到 Xbox CN1（assets1）').click()
     smoke.locator('#view > .cbi-page-actions').get_by_role('button', name='保存', exact=True).click()
     expect(smoke.get_by_text('已保存，等待应用。')).to_be_visible()
     assert not requests
@@ -859,12 +1000,27 @@ with sync_playwright() as playwright:
     expect(app.get_by_text('服务运行中', exact=True)).to_be_visible(timeout=15000)
     expect(app.get_by_text('加速已暂停', exact=True)).to_be_hidden()
     print('PASS: the service page shows both DNS pause reasons and updates after automatic recovery')
+    smoke.goto(base_url + '/speed')
+    for source, group, label in [('cn1_2', 'main2', 'CN1（assets2）'), ('cn2_2', 'legacy2', 'CN2（dlassets2）')]:
+        app.get_by_label('在线 IP 来源').select_option(source)
+        app.get_by_role('checkbox', name='选择 93.184.216.21').check()
+        app.get_by_role('button', name='开始测速').click()
+        app.get_by_role('button', name=f'选用到 Xbox {label}').click()
+        assert state['_probes'][-1]['group'] == group
+    apply(smoke)
+    expect(smoke.get_by_text('已保存并应用。')).to_be_visible()
+    assert state['main2_ip'] == state['legacy2_ip'] == '93.184.216.21'
+    assert set(json.loads(requests[-1]['extra'])) == {'main2_ip', 'legacy2_ip'}
+    assert 'main_ip' not in requests[-1] and 'legacy_ip' not in requests[-1]
+    print('PASS: selecting secondary CDN probes updates only the respective secondary IP settings')
     smoke.close()
 
     budget_context = browser.new_context()
     budget_page = budget_context.new_page()
     budget_state = initial.copy()
-    budget_state['_probe_results'] = {'93.184.216.22': {'speed': '90000000'}}
+    budget_state['_probe_results'] = {
+        '93.184.216.22': {'speed': '90000000'},
+    }
     serve_luci(budget_page, bootstrap, budget_state, [], [])
     budget_page.goto(base_url + '/speed')
     budget_app = budget_page.locator('.xb-app')
@@ -1072,7 +1228,7 @@ with sync_playwright() as playwright:
     expect(node).to_be_hidden()
     routing.select_option('custom')
     upstream.fill('8.8.8.8')
-    cn1 = profile.get_by_label('Xbox cn1 下载 IP', exact=True)
+    cn1 = profile.get_by_label('Xbox CN1（assets1）下载 IP', exact=True)
     cn1.fill('2606:4700::1111')
     profile.get_by_role('button', name='确定', exact=True).click()
     expect(profile.get_by_role('alert')).to_have_text('Xbox cn1、cn2 线路请填写公网 IPv4 节点。')
