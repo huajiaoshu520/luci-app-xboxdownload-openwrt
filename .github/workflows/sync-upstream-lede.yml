@@ -27,7 +27,14 @@ jobs:
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
           git fetch --no-tags https://github.com/Zachery-Liu/luci-app-xboxdownload-openwrt.git main
-          git merge --no-edit FETCH_HEAD
+          before=$(git rev-parse HEAD)
+          if ! git merge --no-ff --no-commit FETCH_HEAD; then
+            git rev-parse --verify --quiet MERGE_HEAD >/dev/null || exit 1
+          fi
+          if git rev-parse --verify --quiet MERGE_HEAD >/dev/null; then
+            git restore --source="$before" --staged --worktree -- .github/workflows/
+            git commit --no-edit
+          fi
 
       - name: Verify the LEDE package install recipe
         run: |
