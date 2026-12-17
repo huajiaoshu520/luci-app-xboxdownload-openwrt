@@ -1,5 +1,6 @@
 import json
 import os
+import re
 from ipaddress import ip_address, ip_interface
 from pathlib import Path
 from urllib.parse import urlparse
@@ -178,7 +179,7 @@ children = {path.rsplit('/', 1)[1]: dict(page, satisfied=True) for path, page in
 entry = dict(menu[prefix], satisfied=True, children=children)
 tree = {'children': {'admin': {'satisfied': True, 'title': '管理', 'children': {'services': {'satisfied': True, 'title': '服务', 'children': {'xboxdownload_openwrt': entry}}}}}}
 
-def serve_luci(page, theme, state, requests, loads, menu_script='menu-bootstrap'):
+def serve_luci(page, theme, state, requests, loads, menu_script='menu-bootstrap', legacy=False):
     def serve(route):
         path = urlparse(route.request.url).path
         if path.startswith('/cgi-bin/luci/' + prefix):
@@ -202,7 +203,8 @@ def serve_luci(page, theme, state, requests, loads, menu_script='menu-bootstrap'
             return route.fulfill(content_type='text/css', body=theme)
         if path == '/luci-static/resources/xboxdownload_openwrt/logo.svg':
             return route.fulfill(path=str(root / 'docs/assets/logo.svg'), content_type='image/svg+xml')
-        for directory in [local, openwrt]:
+        # A Lua-only firmware has none of the modern system JS modules.
+        for directory in ([local] if legacy else [local, openwrt]):
             file = directory / path.lstrip('/')
             if file.is_file():
                 return route.fulfill(path=str(file), content_type='text/javascript' if file.suffix == '.js' else None)
@@ -467,6 +469,8 @@ def check_deployment(browser, theme):
     serve_luci(page, theme, state, requests, [])
     page.goto(base_url + '/settings')
     mode = page.get_by_label('服务模式', exact=True)
+    expect(page.get_by_label('Xbox CN1（assets2）下载 IP', exact=True)).to_have_attribute('placeholder', '留空沿用 assets1 的 IP')
+    expect(page.get_by_label('Xbox CN2（dlassets2）下载 IP', exact=True)).to_have_attribute('placeholder', '留空沿用 dlassets 的 IP')
     expect(mode.locator('option')).to_have_text(['跳转加速（DNS + HTTP 302）', '节点加速（仅 DNS）'])
     expect(mode).to_have_value('redirect')
     deployment = page.get_by_label('部署模式', exact=True)
@@ -835,6 +839,8 @@ def check_config_backup(browser, theme):
     settings = dict(backup['settings'], client='192.168.1.155', main_ip='93.184.216.31',
                     ipv6_devices='192.168.1.155/02:00:00:00:00:55/dns', device_routes=route)
     settings.pop('paused_devices')
+    settings.pop('main2_ip')
+    settings.pop('legacy2_ip')
     settings.pop('dns_port')
     settings.pop('http_port')
     assert settings.pop('deployment') == 'gateway'
@@ -848,6 +854,7 @@ def check_config_backup(browser, theme):
     dialog.get_by_role('button', name='载入草稿').click()
     page.get_by_role('link', name='默认线路', exact=True).click()
     expect(field(page)).to_have_value('93.184.216.31')
+    expect(page.get_by_label('Xbox CN1（assets2）下载 IP', exact=True)).to_have_value('')
     assert not requests
     apply(page)
     expect(page.get_by_text('已保存并应用。')).to_be_visible()
@@ -1030,8 +1037,57 @@ def check_diagnostic_exports(browser, theme):
     page.close()
 
 
+def check_legacy_frame(browser):
+    page = browser.new_page(color_scheme='light')
+    errors = []
+    page.on('pageerror', lambda error: errors.append(str(error)))
+    serve_luci(page, '', initial.copy(), [], [], legacy=True)
+    compat = root / 'package/compat'
+    static = '/luci-static/xboxdownload-compat'
+    page.route('http://luci.test' + static + '/**', lambda route: route.fulfill(
+        path=str(compat / 'vendor' / Path(urlparse(route.request.url).path).name)))
+
+    # Render the frame with the source menu and the existing fake RPC endpoint.
+    template = (compat / 'frame.htm').read_text(encoding='utf-8')
+    tabs = ''.join(f'<li><a href="{base_url}/{name}">{item["title"]}</a></li>'
+                   for name, item in children.items())
+    template = re.sub(r'<% for .*?<% end %>', tabs, template, flags=re.S)
+    template = template.split('<!doctype html>', 1)[1]
+    template = template.replace('<%=root%>', static).replace('@VERSION@', 'test')
+    template = template.replace('<%=(url():gsub("/$", ""))%>', '/cgi-bin/luci')
+    template = template.replace('<%=url("admin/services/xboxdownload_openwrt/rpc")%>', '/ubus')
+    template = template.replace('<%=token%>', '0' * 32)
+
+    def render(route):
+        tab = urlparse(route.request.url).path.rsplit('/', 1)[1]
+        doc = template.replace('<%=tab%>', tab).replace('<%=viewname%>', children[tab]['action']['path'])
+        route.fulfill(content_type='text/html; charset=utf-8', body='<!doctype html>' + doc)
+
+    page.route(base_url + '/**', render)
+    page.route('http://luci.test/shell', lambda route: route.fulfill(
+        content_type='text/html', body=f'<iframe width="1000" height="680" src="{base_url}/service"></iframe>'))
+    page.goto('http://luci.test/shell')
+    frame = page.frame_locator('iframe')
+    expect(frame.locator('.xb-state')).to_have_text('服务运行中')
+    for name, item in children.items():
+        frame.locator('#tabmenu').get_by_role('link', name=item['title'], exact=True).click()
+        expect(frame.locator('#tabmenu [aria-current="page"]')).to_have_text(item['title'])
+        expect(frame.locator('.xb-app')).to_be_visible()
+    frame.locator('#tabmenu').get_by_role('link', name='设置', exact=True).click()
+    deployment = frame.get_by_label('部署模式', exact=True)
+    deployment.select_option('shared')
+    for scheme in ('light', 'dark', 'light'):
+        page.emulate_media(color_scheme=scheme)
+        expect(frame.locator('html')).to_have_css('color-scheme', scheme)
+        expect(deployment).to_have_value('shared')
+    assert not errors, errors
+    page.close()
+
+
 with sync_playwright() as playwright:
     browser = playwright.chromium.launch(channel=os.environ.get('PLAYWRIGHT_CHANNEL'), headless=True)
+    check_legacy_frame(browser)
+    print('PASS: Lua compatibility frame loads all tabs without system JS and follows browser color changes')
     check_deployment(browser, bootstrap)
     print('PASS: gateway and both side router modes, address selection and DNS-only settings')
     check_rpc_recovery(browser, bootstrap)
@@ -1370,21 +1426,34 @@ with sync_playwright() as playwright:
     routing.select_option('custom')
     upstream.fill('8.8.8.8')
     cn1 = profile.get_by_label('Xbox CN1（assets1）下载 IP', exact=True)
+    cn1_second = profile.get_by_label('Xbox CN1（assets2）下载 IP', exact=True)
+    cn2_second = profile.get_by_label('Xbox CN2（dlassets2）下载 IP', exact=True)
+    expect(cn1_second).to_have_attribute('placeholder', '留空沿用 assets1 的 IP')
+    expect(cn2_second).to_have_attribute('placeholder', '留空沿用 dlassets 的 IP')
     cn1.fill('2606:4700::1111')
     profile.get_by_role('button', name='确定', exact=True).click()
     expect(profile.get_by_role('alert')).to_have_text('Xbox cn1、cn2 线路请填写公网 IPv4 节点。')
-    cn1.fill('')
+    cn1.fill('93.184.216.22')
     node.fill('2606:4700::1111')
     profile.get_by_role('button', name='确定', exact=True).click()
     expect(profile_page.get_by_text('自定义线路', exact=True)).to_be_visible()
     apply(profile_page)
     expect(profile_page.get_by_text('已保存并应用。')).to_be_visible()
-    assert device_state['device_routes'] == '192.168.1.156/0/8.8.8.8///2606:4700::1111/////'
+    assert device_state['device_routes'] == '192.168.1.156/0/8.8.8.8/93.184.216.22//2606:4700::1111/////'
     assert device_state['main_ip'] == initial['main_ip']
     profile_page.reload()
     edit.click()
     expect(upstream).to_have_value('8.8.8.8')
     expect(node).to_have_value('2606:4700::1111')
+    expect(cn1_second).to_have_value('')
+    cn1_second.fill('93.184.216.22')
+    profile.get_by_role('button', name='确定', exact=True).click()
+    apply(profile_page)
+    expect(profile_page.get_by_text('已保存并应用。')).to_be_visible()
+    assert device_state['device_routes'].endswith('/93.184.216.22/')
+    profile_page.reload()
+    edit.click()
+    expect(cn1_second).to_have_value('93.184.216.22')
     routing.select_option('shared')
     profile.get_by_role('button', name='确定', exact=True).click()
     apply(profile_page)
